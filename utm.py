@@ -71,7 +71,22 @@ def access(c, target, write=False):
         r is not None and (not write or r["mode"] == "ask"),
         "Missing or expired permission",
     )
+    if write:
+        require(
+            not needs_review(c, target, r["nonce"]),
+            "Previous delivery uncertain. Inspect the terminal and renew its grant.",
+        )
     return r
+
+
+def needs_review(c, target, nonce):
+    return (
+        c.execute(
+            "SELECT 1 FROM queue WHERE target=? AND nonce=? AND status='uncertain'",
+            (target, nonce),
+        ).fetchone()
+        is not None
+    )
 
 
 def targets():
@@ -79,7 +94,8 @@ def targets():
         granted = [
             dict(row)
             for row in c.execute(
-                "SELECT target,mode,expiry FROM grants WHERE expiry>?", (time.time(),)
+                "SELECT target,mode,expiry,nonce FROM grants WHERE expiry>?",
+                (time.time(),),
             )
         ]
     result = []
@@ -95,7 +111,19 @@ def targets():
             result.append(
                 dict(**g, live=g["target"] in live, metadata=live.get(g["target"], {}))
             )
-    return result
+    # Discovery can block on an application. Re-check all grants before
+    # disclosing metadata, including grants replaced with a new nonce.
+    visible = []
+    with db() as c:
+        for item in result:
+            nonce = item.pop("nonce")
+            if c.execute(
+                "SELECT 1 FROM grants WHERE target=? AND nonce=? AND expiry>?",
+                (item["target"], nonce, time.time()),
+            ).fetchone():
+                item["needs_review"] = needs_review(c, item["target"], nonce)
+                visible.append(item)
+    return visible
 
 
 def read(target, lines=50):
@@ -141,8 +169,8 @@ def propose(target, revision, command):
         require(access(c, target, True)["nonce"] == g["nonce"], "Grant changed")
         require(
             not c.execute(
-                "SELECT 1 FROM queue WHERE target=? AND status IN ('pending','dispatching')",
-                (target,),
+                "SELECT 1 FROM queue WHERE target=? AND nonce=? AND status IN ('pending','dispatching')",
+                (target, g["nonce"]),
             ).fetchone(),
             "A request is already pending or uncertain",
         )
@@ -298,13 +326,17 @@ def main():
     elif a.verb == "grants":
         with db() as c:
             for row in c.execute(
-                "SELECT target,mode,expiry FROM grants WHERE expiry>?", (time.time(),)
+                "SELECT target,mode,expiry,nonce FROM grants WHERE expiry>?",
+                (time.time(),),
             ):
                 print(
                     ascii(row[0]),
                     row[1],
                     int(row[2] - time.time()),
                     "seconds remaining",
+                    "CHECK UNCERTAIN DELIVERY"
+                    if needs_review(c, row[0], row[3])
+                    else "",
                 )
     elif a.verb == "grant":
         if a.mode != "off":

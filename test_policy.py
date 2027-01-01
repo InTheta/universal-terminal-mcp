@@ -131,3 +131,63 @@ class Policy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 utm.decide(k, r, True)
             self.assertEqual(utm.status(k), "submitted")
+
+    def test_uncertain_blocks_until_new_grant(self):
+        key, row = self.request()
+        with patch.object(self.d, "send", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                utm.decide(key, row, True)
+        listing = utm.targets()[0]
+        self.assertTrue(listing["needs_review"])
+        self.assertNotIn("nonce", listing)
+        self.assertEqual(utm.read(self.t)["revision"], "r1")
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            utm.propose(self.t, "r1", "echo another")
+        utm.grant(self.t, "ask")
+        self.assertFalse(utm.targets()[0]["needs_review"])
+        self.assertEqual(utm.propose(self.t, "r1", "echo another")["status"], "pending")
+        self.assertEqual(utm.status(key), "uncertain")
+
+    def test_revoked_during_discovery(self):
+        utm.grant(self.t, "read")
+
+        def discover():
+            utm.grant(self.t, "off")
+            return {self.t: {"client": "private"}}
+
+        with patch.object(self.d, "list", side_effect=discover):
+            self.assertEqual(utm.targets(), [])
+
+    def test_grant_replaced_during_read(self):
+        utm.grant(self.t, "read")
+
+        def snapshot(_):
+            utm.grant(self.t, "read")
+            return "private", "r1", True
+
+        with patch.object(self.d, "snapshot", side_effect=snapshot):
+            with self.assertRaisesRegex(ValueError, "Grant changed"):
+                utm.read(self.t)
+
+    def test_revoked_during_dispatch(self):
+        k, r = self.request()
+        with patch.object(
+            utm.time, "sleep", side_effect=lambda delay: utm.grant(self.t, "off")
+        ):
+            with self.assertRaises(ValueError):
+                utm.decide(k, r, True)
+        self.assertFalse(self.d.sent)
+        self.assertEqual(utm.status(k), "rejected")
+
+    def test_expired_during_dispatch(self):
+        k, r = self.request()
+        with patch.object(utm.time, "time", return_value=r["expiry"] - 1) as clock:
+            def advance(delay):
+                if delay:
+                    clock.return_value = r["expiry"] + 1
+
+            with patch.object(utm.time, "sleep", side_effect=advance):
+                with self.assertRaises(ValueError):
+                    utm.decide(k, r, True)
+        self.assertFalse(self.d.sent)
+        self.assertEqual(utm.status(k), "rejected")
