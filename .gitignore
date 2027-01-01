@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+*.log
+*.pyc
+.env*
+*.bak
+*.zip
